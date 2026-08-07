@@ -55,7 +55,7 @@ async def admin_check(interaction: discord.Interaction) -> bool:
 # --------------------------------------------------
 class ProfileModal(ui.Modal, title="自分のステータス・フレコ登録"):
     tokko = ui.TextInput(label="特攻キャラクターの所持状況", placeholder="例: 覚醒エルゼメキア所持 / 特攻なし", required=True)
-    avg_damage = ui.TextInput(label="平均ダメージ", placeholder="例: フルコンボで約50万 / 10万程度", required=True)
+    avg_damage = ui.TextInput(label="平均ダメージ", placeholder="例: フルは約50万 / 初手は約10万程度", required=True)
     friend_code = ui.TextInput(label="フレンドコード", placeholder="例: abc12345 (半角英数字)", required=True, max_length=20)
 
     async def on_submit(self, interaction: discord.Interaction):
