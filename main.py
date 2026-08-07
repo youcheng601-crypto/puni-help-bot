@@ -40,13 +40,13 @@ db = {
 # 共通チェック関数（管理者権限）
 # --------------------------------------------------
 def is_admin(interaction: discord.Interaction) -> bool:
-    # 管理者権限、または「チャンネルの管理(作成など)」「メッセージの管理(削除など)」のいずれかを持っていればOKとする
+    # 管理者権限、または「チャンネルの管理」「メッセージの管理」のいずれかを持っていればOKとする
     perms = interaction.user.guild_permissions
     return perms.administrator or perms.manage_channels or perms.manage_messages
 
 async def admin_check(interaction: discord.Interaction) -> bool:
     if not is_admin(interaction):
-        await interaction.response.send_message("❌ このコマンドは管理者、または「チャンネルの管理(作成など)」「メッセージの管理(削除など)」の権限を持つ人のみ使用できます。", ephemeral=True)
+        await interaction.response.send_message("❌ このコマンドは管理者（またはメッセージ・チャンネル管理権限を持つ人）のみ使用できます。", ephemeral=True)
         return False
     return True
 
