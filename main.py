@@ -30,7 +30,6 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 db = {
     "panel_channel_id": None,      # パネル設置チャンネルID
     "log_channel_id": None,        # 集計・通知チャンネルID
-    "request_channel_id": None,    # お助け募集カードを送信するチャンネルID
     "event_active": False,         # イベント中かどうか
     "help_requests": {},           # 募集データ {message_id: data}
     "user_profiles": {},           # ユーザー情報 {user_id: {tokko: str, avg_damage: str, friend_code: str}}
@@ -55,7 +54,7 @@ async def admin_check(interaction: discord.Interaction) -> bool:
 # --------------------------------------------------
 class ProfileModal(ui.Modal, title="自分のステータス・フレコ登録"):
     tokko = ui.TextInput(label="特攻キャラクターの所持状況", placeholder="例: 覚醒エルゼメキア所持 / 特攻なし", required=True)
-    avg_damage = ui.TextInput(label="平均ダメージ", placeholder="例: フルは約50万 / 初手は約10万程度", required=True)
+    avg_damage = ui.TextInput(label="平均ダメージ", placeholder="例: フルコンボで約50万 / 10万程度", required=True)
     friend_code = ui.TextInput(label="フレンドコード", placeholder="例: abc12345 (半角英数字)", required=True, max_length=20)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -68,12 +67,13 @@ class ProfileModal(ui.Modal, title="自分のステータス・フレコ登録")
         await interaction.response.send_message("✅ ステータスとフレンドコードを更新しました！募集カード参加時に反映されます。", ephemeral=True)
 
 # --------------------------------------------------
-# UI: お助け募集作成モーダル
+# UI: お助け募集作成モーダル（送信先チャンネル選択を追加）
 # --------------------------------------------------
 class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
     boss_level = ui.TextInput(label="対象レベル", placeholder="例: Lv10", required=True)
     date_str = ui.TextInput(label="日付指定", placeholder="例: 8/8 または 今日 (半角)", required=True)
     start_time_str = ui.TextInput(label="開始予定時間", placeholder="例: 21:30 (半角数字推奨)", required=True)
+    target_channel_name = ui.TextInput(label="送信先の部屋（チャンネル名）", placeholder="例: #お助け募集 または 空欄で現在の部屋", required=False)
     memo = ui.TextInput(label="メモ（任意）", placeholder="例: 初手打てる方お願いします！", style=discord.TextStyle.paragraph, required=False)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -84,6 +84,22 @@ class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
         user = interaction.user
         profile = db["user_profiles"].get(user.id, {})
         friend_code = profile.get("friend_code", "未登録")
+
+        # 送信先チャンネルの決定
+        target_channel = interaction.channel
+        channel_input = self.target_channel_name.value.strip()
+        if channel_input:
+            # メンション形式（<#ID>）やチャンネル名から探す
+            if channel_input.startswith("<#") and channel_input.endswith(">"):
+                ch_id = int(channel_input[2:-1])
+                found_ch = interaction.guild.get_channel(ch_id)
+                if found_ch:
+                    target_channel = found_ch
+            else:
+                clean_name = channel_input.lstrip("#")
+                found_ch = discord.utils.get(interaction.guild.text_channels, name=clean_name)
+                if found_ch:
+                    target_channel = found_ch
 
         embed = discord.Embed(
             title=f"🔴 【お助け募集】レベル: {self.boss_level.value}",
@@ -102,19 +118,18 @@ class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
 
         view = HelpCardView(author_id=user.id)
         
-        target_channel_id = db.get("request_channel_id")
-        target_channel = interaction.guild.get_channel(target_channel_id) if target_channel_id else interaction.channel
+        # 指定されたチャンネルへ募集カードを送信
+        msg = await target_channel.send(embed=embed, view=view)
 
-        if target_channel and target_channel != interaction.channel:
-            msg = await target_channel.send(embed=embed, view=view)
-            await interaction.response.send_message(f"✅ {target_channel.mention} にお助け募集カードを送信しました！", ephemeral=True)
+        if target_channel != interaction.channel:
+            await interaction.response.send_message(f"✅ {target_channel.mention} に最適なお助け募集カードを送信しました！", ephemeral=True)
         else:
-            await interaction.response.send_message(embed=embed, view=view)
-            msg = await interaction.original_response()
+            await interaction.response.send_message("✅ お助け募集カードを作成しました！", ephemeral=True)
 
         db["help_requests"][msg.id] = {
             "author_id": user.id,
             "author_name": user.display_name,
+            "channel_id": target_channel.id,
             "level": self.boss_level.value,
             "date_str": self.date_str.value,
             "start_time_str": self.start_time_str.value,
@@ -135,7 +150,6 @@ class CopyFriendCodeView(ui.View):
 
     @ui.button(label="📋 コピー用テキストを表示", style=discord.ButtonStyle.secondary)
     async def show_code(self, interaction: discord.Interaction, button: ui.Button):
-        # Discordの仕様上ボタンから直接クリップボードには書き込めないため、長押し等でコピーしやすいコードブロック専用メッセージを送信します
         await interaction.response.send_message(
             f"下の枠内のテキストを長押しまたはタップしてコピーしてください！\n``` {self.friend_code} ```", 
             ephemeral=True
@@ -189,7 +203,6 @@ class HelpCardView(ui.View):
         if user not in req_data["first_hits"]:
             req_data["first_hits"].append(user)
 
-        # 依頼者のフレンドコードを取得してコピー用に案内
         author_profile = db["user_profiles"].get(req_data["author_id"], {"friend_code": "未登録"})
         author_fc = author_profile.get("friend_code", "未登録")
 
@@ -218,7 +231,6 @@ class HelpCardView(ui.View):
         if user not in req_data["full_hits"]:
             req_data["full_hits"].append(user)
 
-        # 依頼者のフレンドコードを取得してコピー用に案内
         author_profile = db["user_profiles"].get(req_data["author_id"], {"friend_code": "未登録"})
         author_fc = author_profile.get("friend_code", "未登録")
 
@@ -317,24 +329,16 @@ class PanelView(ui.View):
 # アプリケーションコマンド（Slash Commands）
 # --------------------------------------------------
 
-@bot.tree.command(name="チャンネル設定", description="【管理者】パネル用・ログ用・募集用のチャンネルを設定します")
-async def set_channels(
-    interaction: discord.Interaction, 
-    パネル用: discord.TextChannel, 
-    ログ集計用: discord.TextChannel,
-    募集用チャンネル: discord.TextChannel = None
-):
+@bot.tree.command(name="チャンネル設定", description="【管理者】パネル用・ログ用のチャンネルを設定します")
+async def set_channels(interaction: discord.Interaction, パネル用: discord.TextChannel, ログ集計用: discord.TextChannel):
     if not await admin_check(interaction):
         return
 
     db["panel_channel_id"] = パネル用.id
     db["log_channel_id"] = ログ集計用.id
-    if 募集用チャンネル:
-        db["request_channel_id"] = 募集用チャンネル.id
 
-    req_ch_str = f"\n・お助け募集送信先: {募集用チャンネル.mention}" if 募集用チャンネル else ""
     await interaction.response.send_message(
-        f"✅ チャンネルを設定しました！\n・パネル設置先: {パネル用.mention}\n・ログ・通知用: {ログ集計用.mention}{req_ch_str}",
+        f"✅ チャンネルを設定しました！\n・パネル設置先: {パネル用.mention}\n・ログ・通知用: {ログ集計用.mention}",
         ephemeral=True
     )
 
@@ -414,8 +418,12 @@ async def show_schedule(interaction: discord.Interaction):
             author_name = data.get("author_name", "不明なユーザー")
 
         participants_cnt = len(data["first_hits"]) + len(data["full_hits"])
+        
+        # 💡 各募集メッセージへ直接ジャンプできるDiscordのメッセージリンクURLを生成
+        channel_id = data.get("channel_id", interaction.channel_id)
+        msg_jump_url = f"https://discord.com/channels/{interaction.guild.id}/{channel_id}/{msg_id}"
 
-        val = f"👑 依頼者: {author_name}\n📅 日付: {data.get('date_str', '未設定')}\n⏰ 時間: {data['start_time_str']}\n👥 参加者: {participants_cnt}名"
+        val = f"👑 依頼者: {author_name}\n📅 日付: {data.get('date_str', '未設定')}\n⏰ 時間: {data['start_time_str']}\n👥 参加者: {participants_cnt}名\n🔗 [募集カードへ移動]({msg_jump_url})"
         if data["memo"]:
             val += f"\n📝 メモ: {data['memo']}"
 
@@ -446,13 +454,15 @@ async def check_reminders():
                     targets = set([data["author_id"]] + [u.id for u in data["first_hits"] + data["full_hits"]])
                     mentions = " ".join([f"<@{uid}>" for uid in targets])
 
-                    channel_id = db["log_channel_id"] or db["panel_channel_id"]
+                    channel_id = data.get("channel_id") or db.get("log_channel_id") or db.get("panel_channel_id")
                     if channel_id:
                         channel = bot.get_channel(channel_id)
                         if channel:
+                            msg_jump_url = f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{msg_id}"
                             await channel.send(
                                 f"⏰ **【まもなく開始！】**\n{mentions}\n"
-                                f"日付 `{data.get('date_str', '今日')}` ⏰ `{data['start_time_str']}` から、レベル `{data['level']}` のお助けが始まります！準備をお願いします！"
+                                f"日付 `{data.get('date_str', '今日')}` ⏰ `{data['start_time_str']}` から、レベル `{data['level']}` のお助けが始まります！\n"
+                                f"🔗 [募集カードはこちら]({msg_jump_url})"
                             )
         except Exception:
             pass
