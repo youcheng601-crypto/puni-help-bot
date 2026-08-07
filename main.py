@@ -40,11 +40,13 @@ db = {
 # 共通チェック関数（管理者権限）
 # --------------------------------------------------
 def is_admin(interaction: discord.Interaction) -> bool:
-    return interaction.user.guild_permissions.administrator
+    # 管理者権限、または「チャンネルの管理」「メッセージの管理」のいずれかを持っていればOKとする
+    perms = interaction.user.guild_permissions
+    return perms.administrator or perms.manage_channels or perms.manage_messages
 
 async def admin_check(interaction: discord.Interaction) -> bool:
     if not is_admin(interaction):
-        await interaction.response.send_message("❌ このコマンドは管理者のみ使用できます。", ephemeral=True)
+        await interaction.response.send_message("❌ このコマンドは管理者（またはメッセージ・チャンネル管理権限を持つ人）のみ使用できます。", ephemeral=True)
         return False
     return True
 
@@ -102,7 +104,7 @@ class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
             "start_time_str": self.start_time_str.value,
             "memo": self.memo.value,
             "first_hits": [],     # 初手担当
-            "full_hits": [],      # フル打ち担当
+            "full_hits": [],      # フル担当
             "notified": False,    # リマインド送信済みフラグ
             "created_at": datetime.datetime.now()
         }
@@ -129,7 +131,7 @@ class HelpCardView(ui.View):
         if first_list:
             text += "**【初手】**\n" + "\n".join([f"・{u.mention}" for u in first_list]) + "\n"
         if full_list:
-            text += "**【フル打ち】**\n" + "\n".join([f"・{u.mention}" for u in full_list]) + "\n"
+            text += "**【フル】**\n" + "\n".join([f"・{u.mention}" for u in full_list]) + "\n"
 
         if not text:
             text = "まだ参加者はいません"
@@ -138,7 +140,7 @@ class HelpCardView(ui.View):
         embed.set_field_at(4, name=f"👥 現在の参加予定 ({total_count}名)", value=text, inline=False)
         await interaction.message.edit(embed=embed)
 
-    @ui.button(label="🥊 初手を打つ", style=discord.ButtonStyle.primary)
+    @ui.button(label="🥊 初手", style=discord.ButtonStyle.primary)
     async def hit_first(self, interaction: discord.Interaction, button: ui.Button):
         req_data = db["help_requests"].get(interaction.message.id)
         user = interaction.user
@@ -150,12 +152,12 @@ class HelpCardView(ui.View):
 
         profile = db["user_profiles"].get(user.id, {"tokko": "未設定", "avg_damage": "未設定"})
         await interaction.response.send_message(
-            f"✅ 「初手を打つ」で登録しました！\n(あなたの特攻: {profile['tokko']} / 平均ダメ: {profile['avg_damage']})",
+            f"✅ 「初手」で登録しました！\n(あなたの特攻: {profile['tokko']} / 平均ダメ: {profile['avg_damage']})",
             ephemeral=True
         )
         await self.update_embed(interaction)
 
-    @ui.button(label="💥 フルを打つ", style=discord.ButtonStyle.success)
+    @ui.button(label="💥 フル", style=discord.ButtonStyle.success)
     async def hit_full(self, interaction: discord.Interaction, button: ui.Button):
         req_data = db["help_requests"].get(interaction.message.id)
         user = interaction.user
@@ -167,7 +169,7 @@ class HelpCardView(ui.View):
 
         profile = db["user_profiles"].get(user.id, {"tokko": "未設定", "avg_damage": "未設定"})
         await interaction.response.send_message(
-            f"✅ 「フルを打つ」で登録しました！\n(あなたの特攻: {profile['tokko']} / 平均ダメ: {profile['avg_damage']})",
+            f"✅ 「フル」で登録しました！\n(あなたの特攻: {profile['tokko']} / 平均ダメ: {profile['avg_damage']})",
             ephemeral=True
         )
         await self.update_embed(interaction)
