@@ -30,6 +30,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 db = {
     "panel_channel_id": None,      # パネル設置チャンネルID
     "log_channel_id": None,        # 集計・通知チャンネルID
+    "request_channel_id": None,    # 💡 募集カード送信先チャンネルID
     "event_active": False,         # イベント中かどうか
     "help_requests": {},           # 募集データ {message_id: data}
     "user_profiles": {},           # ユーザー情報 {user_id: {tokko: str, avg_damage: str, friend_code: str}}
@@ -67,13 +68,12 @@ class ProfileModal(ui.Modal, title="自分のステータス・フレコ登録")
         await interaction.response.send_message("✅ ステータスとフレンドコードを更新しました！募集カード参加時に反映されます。", ephemeral=True)
 
 # --------------------------------------------------
-# UI: お助け募集作成モーダル（送信先チャンネル選択を追加）
+# UI: お助け募集作成モーダル
 # --------------------------------------------------
 class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
     boss_level = ui.TextInput(label="対象レベル", placeholder="例: Lv10", required=True)
     date_str = ui.TextInput(label="日付指定", placeholder="例: 8/8 または 今日 (半角)", required=True)
     start_time_str = ui.TextInput(label="開始予定時間", placeholder="例: 21:30 (半角数字推奨)", required=True)
-    target_channel_name = ui.TextInput(label="送信先の部屋（チャンネル名）", placeholder="例: #お助け募集 または 空欄で現在の部屋", required=False)
     memo = ui.TextInput(label="メモ（任意）", placeholder="例: 初手打てる方お願いします！", style=discord.TextStyle.paragraph, required=False)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -84,22 +84,6 @@ class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
         user = interaction.user
         profile = db["user_profiles"].get(user.id, {})
         friend_code = profile.get("friend_code", "未登録")
-
-        # 送信先チャンネルの決定
-        target_channel = interaction.channel
-        channel_input = self.target_channel_name.value.strip()
-        if channel_input:
-            # メンション形式（<#ID>）やチャンネル名から探す
-            if channel_input.startswith("<#") and channel_input.endswith(">"):
-                ch_id = int(channel_input[2:-1])
-                found_ch = interaction.guild.get_channel(ch_id)
-                if found_ch:
-                    target_channel = found_ch
-            else:
-                clean_name = channel_input.lstrip("#")
-                found_ch = discord.utils.get(interaction.guild.text_channels, name=clean_name)
-                if found_ch:
-                    target_channel = found_ch
 
         embed = discord.Embed(
             title=f"🔴 【お助け募集】レベル: {self.boss_level.value}",
@@ -118,11 +102,14 @@ class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
 
         view = HelpCardView(author_id=user.id)
         
-        # 指定されたチャンネルへ募集カードを送信
+        # 💡 /チャンネル設定 で指定された募集用チャンネルがあればそこに送信、なければ現在のチャンネルに送信
+        target_channel_id = db.get("request_channel_id")
+        target_channel = interaction.guild.get_channel(target_channel_id) if target_channel_id else interaction.channel
+
         msg = await target_channel.send(embed=embed, view=view)
 
         if target_channel != interaction.channel:
-            await interaction.response.send_message(f"✅ {target_channel.mention} に最適なお助け募集カードを送信しました！", ephemeral=True)
+            await interaction.response.send_message(f"✅ {target_channel.mention} にお助け募集カードを送信しました！", ephemeral=True)
         else:
             await interaction.response.send_message("✅ お助け募集カードを作成しました！", ephemeral=True)
 
@@ -329,16 +316,24 @@ class PanelView(ui.View):
 # アプリケーションコマンド（Slash Commands）
 # --------------------------------------------------
 
-@bot.tree.command(name="チャンネル設定", description="【管理者】パネル用・ログ用のチャンネルを設定します")
-async def set_channels(interaction: discord.Interaction, パネル用: discord.TextChannel, ログ集計用: discord.TextChannel):
+@bot.tree.command(name="チャンネル設定", description="【管理者】パネル用・ログ用・募集用のチャンネルを設定します")
+async def set_channels(
+    interaction: discord.Interaction, 
+    パネル用: discord.TextChannel, 
+    ログ集計用: discord.TextChannel,
+    募集用チャンネル: discord.TextChannel = None
+):
     if not await admin_check(interaction):
         return
 
     db["panel_channel_id"] = パネル用.id
     db["log_channel_id"] = ログ集計用.id
+    if 募集用チャンネル:
+        db["request_channel_id"] = 募集用チャンネル.id
 
+    req_ch_text = f"\n・お助け募集送信先: {募集用チャンネル.mention}" if 募集用チャンネル else "\n・お助け募集送信先: 未設定（実行した部屋）"
     await interaction.response.send_message(
-        f"✅ チャンネルを設定しました！\n・パネル設置先: {パネル用.mention}\n・ログ・通知用: {ログ集計用.mention}",
+        f"✅ チャンネルを設定しました！\n・パネル設置先: {パネル用.mention}\n・ログ・通知用: {ログ集計用.mention}{req_ch_text}",
         ephemeral=True
     )
 
