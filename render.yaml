@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: puni-help-bot
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn main:app & python main.py
+    envVars:
+      - key: DISCORD_BOT_TOKEN
+        sync: false
