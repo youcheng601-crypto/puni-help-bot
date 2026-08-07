@@ -30,7 +30,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 db = {
     "panel_channel_id": None,      # パネル設置チャンネルID
     "log_channel_id": None,        # 集計・通知チャンネルID
-    "request_channel_id": None,    # 💡 募集カード送信先チャンネルID
+    "request_channel_id": None,    # 募集カード送信先チャンネルID
     "event_active": False,         # イベント中かどうか
     "help_requests": {},           # 募集データ {message_id: data}
     "user_profiles": {},           # ユーザー情報 {user_id: {tokko: str, avg_damage: str, friend_code: str}}
@@ -102,7 +102,6 @@ class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
 
         view = HelpCardView(author_id=user.id)
         
-        # 💡 /チャンネル設定 で指定された募集用チャンネルがあればそこに送信、なければ現在のチャンネルに送信
         target_channel_id = db.get("request_channel_id")
         target_channel = interaction.guild.get_channel(target_channel_id) if target_channel_id else interaction.channel
 
@@ -313,6 +312,40 @@ class PanelView(ui.View):
         await interaction.response.send_modal(ProfileModal())
 
 # --------------------------------------------------
+# UI: 管理用：募集削除ボタン付きセレクトメニュー・ビュー
+# --------------------------------------------------
+class ManageRequestsView(ui.View):
+    def __init__(self, requests_dict):
+        super().__init__(timeout=180)
+        
+        # セレクトメニューを作成
+        options = []
+        for msg_id, data in list(requests_dict.items())[:25]: # 最大25件まで選択肢に表示
+            label = f"Lv:{data['level']} | 依頼者:{data.get('author_name', '不明')} | 時刻:{data['start_time_str']}"
+            options.append(discord.SelectOption(
+                label=label[:100], 
+                value=str(msg_id), 
+                description=f"日付: {data.get('date_str', '未設定')} (ID末尾...{str(msg_id)[-4:]})"
+            ))
+
+        if options:
+            self.add_item(ManageSelect(options))
+
+class ManageSelect(ui.Select):
+    def __init__(self, options):
+        super().__init__(placeholder="🗑️ 削除・整理したい募集を選択してください", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        msg_id_str = self.values[0]
+        msg_id_int = int(msg_id_str)
+
+        if msg_id_int in db["help_requests"]:
+            del db["help_requests"][msg_id_int]
+            await interaction.response.send_message(f"🗑️ 選択された募集データをデータベースから削除しました！", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"⚠️ すでに削除されているか、データが見つかりませんでした。", ephemeral=True)
+
+# --------------------------------------------------
 # アプリケーションコマンド（Slash Commands）
 # --------------------------------------------------
 
@@ -414,7 +447,6 @@ async def show_schedule(interaction: discord.Interaction):
 
         participants_cnt = len(data["first_hits"]) + len(data["full_hits"])
         
-        # 💡 各募集メッセージへ直接ジャンプできるDiscordのメッセージリンクURLを生成
         channel_id = data.get("channel_id", interaction.channel_id)
         msg_jump_url = f"https://discord.com/channels/{interaction.guild.id}/{channel_id}/{msg_id}"
 
@@ -425,6 +457,22 @@ async def show_schedule(interaction: discord.Interaction):
         embed.add_field(name=f"👾 レベル: {data['level']}", value=val, inline=False)
 
     await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="募集管理", description="【管理者】消えてしまったカード等、不要になったデータをメニューから選んで削除・整理します")
+async def manage_requests(interaction: discord.Interaction):
+    if not await admin_check(interaction):
+        return
+
+    if not db["help_requests"]:
+        await interaction.response.send_message("📋 現在メモリ内に登録されている募集データはありません。", ephemeral=True)
+        return
+
+    view = ManageRequestsView(db["help_requests"])
+    await interaction.response.send_message(
+        "🛠️ **【募集データの管理・整理】**\n下のメニューから削除したい募集を選んでください。選択すると、データベースから即座に削除されます。",
+        view=view,
+        ephemeral=True
+    )
 
 # --------------------------------------------------
 # 定時タスク: 5分前通知（リマインダー）機能
@@ -463,7 +511,7 @@ async def check_reminders():
             pass
 
 # --------------------------------------------------
-# Bot起動時処理
+# Bot起動時問題解決
 # --------------------------------------------------
 @bot.event
 async def on_ready():
