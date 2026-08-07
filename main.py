@@ -30,9 +30,10 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 db = {
     "panel_channel_id": None,      # パネル設置チャンネルID
     "log_channel_id": None,        # 集計・通知チャンネルID
+    "request_channel_id": None,    # お助け募集カードを送信するチャンネルID
     "event_active": False,         # イベント中かどうか
     "help_requests": {},           # 募集データ {message_id: data}
-    "user_profiles": {},           # ユーザー情報 {user_id: {tokko: str, avg_damage: str}}
+    "user_profiles": {},           # ユーザー情報 {user_id: {tokko: str, avg_damage: str, friend_code: str}}
     "help_counts": {},             # お助け達成カウント {user_id: count}
 }
 
@@ -40,36 +41,38 @@ db = {
 # 共通チェック関数（管理者権限）
 # --------------------------------------------------
 def is_admin(interaction: discord.Interaction) -> bool:
-    # 管理者権限、または「チャンネルの管理」「メッセージの管理」のいずれかを持っていればOKとする
     perms = interaction.user.guild_permissions
     return perms.administrator or perms.manage_channels or perms.manage_messages
 
 async def admin_check(interaction: discord.Interaction) -> bool:
     if not is_admin(interaction):
-        await interaction.response.send_message("❌ このコマンドは管理者（またはメッセージ・チャンネル管理権限を持つ人）のみ使用できます。", ephemeral=True)
+        await interaction.response.send_message("❌ このコマンドは管理者、または「チャンネルの管理(作成など)」「メッセージの管理(削除など)」の権限を持つ人のみ使用できます。", ephemeral=True)
         return False
     return True
 
 # --------------------------------------------------
-# UI: 特攻・平均ダメージ登録モーダル
+# UI: 特攻・平均ダメージ・フレンドコード登録モーダル
 # --------------------------------------------------
-class ProfileModal(ui.Modal, title="自分のステータス登録"):
+class ProfileModal(ui.Modal, title="自分のステータス・フレコ登録"):
     tokko = ui.TextInput(label="特攻キャラクターの所持状況", placeholder="例: 覚醒エルゼメキア所持 / 特攻なし", required=True)
     avg_damage = ui.TextInput(label="平均ダメージ", placeholder="例: フルコンボで約50万 / 10万程度", required=True)
+    friend_code = ui.TextInput(label="フレンドコード", placeholder="例: abc12345 (半角英数字)", required=True, max_length=20)
 
     async def on_submit(self, interaction: discord.Interaction):
         user_id = interaction.user.id
         db["user_profiles"][user_id] = {
             "tokko": self.tokko.value,
-            "avg_damage": self.avg_damage.value
+            "avg_damage": self.avg_damage.value,
+            "friend_code": self.friend_code.value
         }
-        await interaction.response.send_message("✅ ステータスを更新しました！募集カード参加時に反映されます。", ephemeral=True)
+        await interaction.response.send_message("✅ ステータスとフレンドコードを更新しました！募集カード参加時に反映されます。", ephemeral=True)
 
 # --------------------------------------------------
 # UI: お助け募集作成モーダル
 # --------------------------------------------------
 class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
     boss_level = ui.TextInput(label="対象レベル", placeholder="例: Lv10", required=True)
+    date_str = ui.TextInput(label="日付指定", placeholder="例: 8/8 または 今日 (半角)", required=True)
     start_time_str = ui.TextInput(label="開始予定時間", placeholder="例: 21:30 (半角数字推奨)", required=True)
     memo = ui.TextInput(label="メモ（任意）", placeholder="例: 初手打てる方お願いします！", style=discord.TextStyle.paragraph, required=False)
 
@@ -78,36 +81,65 @@ class HelpRequestModal(ui.Modal, title="お助け募集の作成"):
             await interaction.response.send_message("⚠️ 現在イベント期間外です。管理者が `/開始` コマンドを実行するまで募集できません。", ephemeral=True)
             return
 
+        user = interaction.user
+        profile = db["user_profiles"].get(user.id, {})
+        friend_code = profile.get("friend_code", "未登録")
+
         embed = discord.Embed(
             title=f"🔴 【お助け募集】レベル: {self.boss_level.value}",
             color=discord.Color.red()
         )
-        embed.add_field(name="👑 依頼者", value=interaction.user.mention, inline=True)
+        embed.add_field(name="👑 依頼者", value=user.mention, inline=True)
         embed.add_field(name="👾 対象レベル", value=self.boss_level.value, inline=True)
-        embed.add_field(name="⏰ 開始予定時刻", value=self.start_time_str.value, inline=False)
+        embed.add_field(name="🔑 フレンドコード", value=f"`{friend_code}`", inline=True)
+        embed.add_field(name="📅 日付", value=self.date_str.value, inline=True)
+        embed.add_field(name="⏰ 開始予定時刻", value=self.start_time_str.value, inline=True)
         
         if self.memo.value:
             embed.add_field(name="📝 メモ", value=self.memo.value, inline=False)
 
         embed.add_field(name="👥 現在の参加予定 (0名)", value="まだ参加者はいません", inline=False)
 
-        view = HelpCardView(author_id=interaction.user.id)
+        view = HelpCardView(author_id=user.id)
         
-        # 募集メッセージを送信
-        await interaction.response.send_message(embed=embed, view=view)
-        msg = await interaction.original_response()
+        target_channel_id = db.get("request_channel_id")
+        target_channel = interaction.guild.get_channel(target_channel_id) if target_channel_id else interaction.channel
 
-        # データベースに記録
+        if target_channel and target_channel != interaction.channel:
+            msg = await target_channel.send(embed=embed, view=view)
+            await interaction.response.send_message(f"✅ {target_channel.mention} にお助け募集カードを送信しました！", ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, view=view)
+            msg = await interaction.original_response()
+
         db["help_requests"][msg.id] = {
-            "author_id": interaction.user.id,
+            "author_id": user.id,
+            "author_name": user.display_name,
             "level": self.boss_level.value,
+            "date_str": self.date_str.value,
             "start_time_str": self.start_time_str.value,
             "memo": self.memo.value,
-            "first_hits": [],     # 初手担当
-            "full_hits": [],      # フル担当
-            "notified": False,    # リマインド送信済みフラグ
+            "first_hits": [],     
+            "full_hits": [],      
+            "notified": False,    
             "created_at": datetime.datetime.now()
         }
+
+# --------------------------------------------------
+# UI: フレンドコードコピー用のモーダル / ビュー部品
+# --------------------------------------------------
+class CopyFriendCodeView(ui.View):
+    def __init__(self, friend_code: str):
+        super().__init__(timeout=60)
+        self.friend_code = friend_code
+
+    @ui.button(label="📋 コピー用テキストを表示", style=discord.ButtonStyle.secondary)
+    async def show_code(self, interaction: discord.Interaction, button: ui.Button):
+        # Discordの仕様上ボタンから直接クリップボードには書き込めないため、長押し等でコピーしやすいコードブロック専用メッセージを送信します
+        await interaction.response.send_message(
+            f"下の枠内のテキストを長押しまたはタップしてコピーしてください！\n``` {self.friend_code} ```", 
+            ephemeral=True
+        )
 
 # --------------------------------------------------
 # UI: 募集カード用アクションボタン
@@ -137,22 +169,38 @@ class HelpCardView(ui.View):
             text = "まだ参加者はいません"
 
         embed = interaction.message.embeds[0]
-        embed.set_field_at(4, name=f"👥 現在の参加予定 ({total_count}名)", value=text, inline=False)
+        for i, field in enumerate(embed.fields):
+            if "現在の参加予定" in field.name:
+                embed.set_field_at(i, name=f"👥 現在の参加予定 ({total_count}名)", value=text, inline=False)
+                break
+        
         await interaction.message.edit(embed=embed)
 
     @ui.button(label="🥊 初手", style=discord.ButtonStyle.primary)
     async def hit_first(self, interaction: discord.Interaction, button: ui.Button):
         req_data = db["help_requests"].get(interaction.message.id)
-        user = interaction.user
+        if not req_data:
+            await interaction.response.send_message("⚠️ この募集データは見つからないか、すでに終了しています。", ephemeral=True)
+            return
 
+        user = interaction.user
         if user in req_data["full_hits"]:
             req_data["full_hits"].remove(user)
         if user not in req_data["first_hits"]:
             req_data["first_hits"].append(user)
 
-        profile = db["user_profiles"].get(user.id, {"tokko": "未設定", "avg_damage": "未設定"})
+        # 依頼者のフレンドコードを取得してコピー用に案内
+        author_profile = db["user_profiles"].get(req_data["author_id"], {"friend_code": "未登録"})
+        author_fc = author_profile.get("friend_code", "未登録")
+
+        profile = db["user_profiles"].get(user.id, {"tokko": "未設定", "avg_damage": "未設定", "friend_code": "未設定"})
+        
+        view = CopyFriendCodeView(author_fc) if author_fc != "未登録" else None
         await interaction.response.send_message(
-            f"✅ 「初手」で登録しました！\n(あなたの特攻: {profile['tokko']} / 平均ダメ: {profile['avg_damage']})",
+            f"✅ 「初手」で登録しました！\n"
+            f"(特攻: {profile['tokko']} / ダメ: {profile['avg_damage']} / あなたのフレコ: `{profile['friend_code']}`)\n\n"
+            f"👑 依頼者のフレンドコード: `{author_fc}`",
+            view=view,
             ephemeral=True
         )
         await self.update_embed(interaction)
@@ -160,16 +208,28 @@ class HelpCardView(ui.View):
     @ui.button(label="💥 フル", style=discord.ButtonStyle.success)
     async def hit_full(self, interaction: discord.Interaction, button: ui.Button):
         req_data = db["help_requests"].get(interaction.message.id)
-        user = interaction.user
+        if not req_data:
+            await interaction.response.send_message("⚠️ この募集データは見つからないか、すでに終了しています。", ephemeral=True)
+            return
 
+        user = interaction.user
         if user in req_data["first_hits"]:
             req_data["first_hits"].remove(user)
         if user not in req_data["full_hits"]:
             req_data["full_hits"].append(user)
 
-        profile = db["user_profiles"].get(user.id, {"tokko": "未設定", "avg_damage": "未設定"})
+        # 依頼者のフレンドコードを取得してコピー用に案内
+        author_profile = db["user_profiles"].get(req_data["author_id"], {"friend_code": "未登録"})
+        author_fc = author_profile.get("friend_code", "未登録")
+
+        profile = db["user_profiles"].get(user.id, {"tokko": "未設定", "avg_damage": "未設定", "friend_code": "未設定"})
+        
+        view = CopyFriendCodeView(author_fc) if author_fc != "未登録" else None
         await interaction.response.send_message(
-            f"✅ 「フル」で登録しました！\n(あなたの特攻: {profile['tokko']} / 平均ダメ: {profile['avg_damage']})",
+            f"✅ 「フル」で登録しました！\n"
+            f"(特攻: {profile['tokko']} / ダメ: {profile['avg_damage']} / あなたのフレコ: `{profile['friend_code']}`)\n\n"
+            f"👑 依頼者のフレンドコード: `{author_fc}`",
+            view=view,
             ephemeral=True
         )
         await self.update_embed(interaction)
@@ -177,8 +237,11 @@ class HelpCardView(ui.View):
     @ui.button(label="❌ 辞退する", style=discord.ButtonStyle.secondary)
     async def decline(self, interaction: discord.Interaction, button: ui.Button):
         req_data = db["help_requests"].get(interaction.message.id)
-        user = interaction.user
+        if not req_data:
+            await interaction.response.send_message("⚠️ この募集データは見つからないか、すでに終了しています。", ephemeral=True)
+            return
 
+        user = interaction.user
         changed = False
         if user in req_data["first_hits"]:
             req_data["first_hits"].remove(user)
@@ -195,42 +258,45 @@ class HelpCardView(ui.View):
 
     @ui.button(label="🗑️ 依頼を取り消す", style=discord.ButtonStyle.danger)
     async def cancel_request(self, interaction: discord.Interaction, button: ui.Button):
-        # 依頼者本人のみ削除可能
-        if interaction.user.id != self.author_id:
-            await interaction.response.send_message("❌ 依頼取り消しは募集した本人のみ実行できます。", ephemeral=True)
+        if interaction.user.id != self.author_id and not is_admin(interaction):
+            await interaction.response.send_message("❌ 依頼取り消しは募集した本人または管理者のみ実行できます。", ephemeral=True)
             return
 
         if interaction.message.id in db["help_requests"]:
             del db["help_requests"][interaction.message.id]
 
-        await interaction.message.delete()
+        try:
+            await interaction.message.delete()
+        except Exception:
+            pass
         await interaction.response.send_message("🗑️ お助け依頼を取り消しました。", ephemeral=True)
 
     @ui.button(label="✅ 討伐完了", style=discord.ButtonStyle.secondary)
     async def complete(self, interaction: discord.Interaction, button: ui.Button):
-        # 依頼者または管理者のみ完了可能
         if interaction.user.id != self.author_id and not is_admin(interaction):
             await interaction.response.send_message("❌ 討伐完了は依頼者本人または管理者のみ押せます。", ephemeral=True)
             return
 
         req_data = db["help_requests"].get(interaction.message.id)
         if req_data:
-            # 手伝ってくれたメンバーにカウント加算
             helpers = set(req_data["first_hits"] + req_data["full_hits"])
             for h in helpers:
                 db["help_counts"][h.id] = db["help_counts"].get(h.id, 0) + 1
 
             del db["help_requests"][interaction.message.id]
 
-        embed = interaction.message.embeds[0]
-        embed.title = "🎉 【討伐完了】お助けリクエスト"
-        embed.color = discord.Color.green()
+        try:
+            embed = interaction.message.embeds[0]
+            embed.title = "🎉 【討伐完了】お助けリクエスト"
+            embed.color = discord.Color.green()
 
-        for child in self.children:
-            child.disabled = True
+            for child in self.children:
+                child.disabled = True
 
-        await interaction.response.edit_message(embed=embed, view=self)
-        await interaction.followup.send("お疲れ様でした！討伐完了として記録しました。")
+            await interaction.response.edit_message(embed=embed, view=self)
+            await interaction.followup.send("お疲れ様でした！討伐完了として記録しました。")
+        except Exception:
+            await interaction.response.send_message("✅ 討伐完了として処理しました。", ephemeral=True)
 
 # --------------------------------------------------
 # UI: パネル常駐ボタン View
@@ -243,7 +309,7 @@ class PanelView(ui.View):
     async def create_request(self, interaction: discord.Interaction, button: ui.Button):
         await interaction.response.send_modal(HelpRequestModal())
 
-    @ui.button(label="📋 自分のステータス（特攻・ダメ）登録", style=discord.ButtonStyle.secondary, custom_id="panel_profile_btn")
+    @ui.button(label="📋 自分のステータス・フレコ登録", style=discord.ButtonStyle.secondary, custom_id="panel_profile_btn")
     async def register_profile(self, interaction: discord.Interaction, button: ui.Button):
         await interaction.response.send_modal(ProfileModal())
 
@@ -251,16 +317,24 @@ class PanelView(ui.View):
 # アプリケーションコマンド（Slash Commands）
 # --------------------------------------------------
 
-@bot.tree.command(name="チャンネル設定", description="【管理者】パネル用・ログ用のチャンネルを設定します")
-async def set_channels(interaction: discord.Interaction, パネル用: discord.TextChannel, ログ集計用: discord.TextChannel):
+@bot.tree.command(name="チャンネル設定", description="【管理者】パネル用・ログ用・募集用のチャンネルを設定します")
+async def set_channels(
+    interaction: discord.Interaction, 
+    パネル用: discord.TextChannel, 
+    ログ集計用: discord.TextChannel,
+    募集用チャンネル: discord.TextChannel = None
+):
     if not await admin_check(interaction):
         return
 
     db["panel_channel_id"] = パネル用.id
     db["log_channel_id"] = ログ集計用.id
+    if 募集用チャンネル:
+        db["request_channel_id"] = 募集用チャンネル.id
 
+    req_ch_str = f"\n・お助け募集送信先: {募集用チャンネル.mention}" if 募集用チャンネル else ""
     await interaction.response.send_message(
-        f"✅ チャンネルを設定しました！\n・パネル設置先: {パネル用.mention}\n・ログ・通知用: {ログ集計用.mention}",
+        f"✅ チャンネルを設定しました！\n・パネル設置先: {パネル用.mention}\n・ログ・通知用: {ログ集計用.mention}{req_ch_str}",
         ephemeral=True
     )
 
@@ -271,10 +345,10 @@ async def setup_panel(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title="🎮 妖怪ウォッチぷにぷに お助け掲示板",
-        description="下のボタンからお助け募集の作成や、自身の特攻ステータス登録ができます！",
+        description="下のボタンからお助け募集の作成や、自身の特攻・フレンドコード登録ができます！",
         color=discord.Color.blue()
     )
-    embed.add_field(name="📌 使い方", value="1. 事前に「ステータス登録」をしておくとスムーズです。\n2. 「お助けを募集する」で開始時間等を登録してください。", inline=False)
+    embed.add_field(name="📌 使い方", value="1. 事前に「ステータス・フレコ登録」をしておくとスムーズです。\n2. 「お助けを募集する」で日付や時間等を登録してください。", inline=False)
 
     await interaction.channel.send(embed=embed, view=PanelView())
     await interaction.response.send_message("お助けパネルを設置しました！", ephemeral=True)
@@ -309,7 +383,6 @@ async def end_event(interaction: discord.Interaction):
     )
 
     if db["help_counts"]:
-        # 回数順にソート
         sorted_counts = sorted(db["help_counts"].items(), key=lambda x: x[1], reverse=True)
         ranking_text = ""
         for rank, (user_id, count) in enumerate(sorted_counts, start=1):
@@ -335,10 +408,14 @@ async def show_schedule(interaction: discord.Interaction):
 
     for msg_id, data in db["help_requests"].items():
         author = bot.get_user(data["author_id"])
-        author_name = author.mention if author else "不明"
+        if author:
+            author_name = author.mention
+        else:
+            author_name = data.get("author_name", "不明なユーザー")
+
         participants_cnt = len(data["first_hits"]) + len(data["full_hits"])
 
-        val = f"👑 依頼者: {author_name}\n⏰ 時間: {data['start_time_str']}\n👥 参加者: {participants_cnt}名"
+        val = f"👑 依頼者: {author_name}\n📅 日付: {data.get('date_str', '未設定')}\n⏰ 時間: {data['start_time_str']}\n👥 参加者: {participants_cnt}名"
         if data["memo"]:
             val += f"\n📝 メモ: {data['memo']}"
 
@@ -352,13 +429,10 @@ async def show_schedule(interaction: discord.Interaction):
 @tasks.loop(seconds=30)
 async def check_reminders():
     now = datetime.datetime.now()
-    # 時間文字列の解析および5分前判定のロジック
-    # (実装を安定させるため、開始予定時間を単純計算可能なケースでリマインド)
     for msg_id, data in list(db["help_requests"].items()):
         if data["notified"]:
             continue
 
-        # 簡易的に開始時刻（HH:MM表記想定）を計算
         try:
             time_parts = data["start_time_str"].split(":")
             if len(time_parts) == 2:
@@ -366,11 +440,9 @@ async def check_reminders():
                 target_min = int(time_parts[1])
                 target_time = now.replace(hour=target_hour, minute=target_min, second=0)
 
-                # 5分前を切っているか判定
                 diff = (target_time - now).total_seconds()
                 if 0 <= diff <= 300: # 5分以内
                     data["notified"] = True
-                    # 通知送信
                     targets = set([data["author_id"]] + [u.id for u in data["first_hits"] + data["full_hits"]])
                     mentions = " ".join([f"<@{uid}>" for uid in targets])
 
@@ -380,21 +452,18 @@ async def check_reminders():
                         if channel:
                             await channel.send(
                                 f"⏰ **【まもなく開始！】**\n{mentions}\n"
-                                f"レベル `{data['level']}` のお助け開始5分前になりました！準備をお願いします！"
+                                f"日付 `{data.get('date_str', '今日')}` ⏰ `{data['start_time_str']}` から、レベル `{data['level']}` のお助けが始まります！準備をお願いします！"
                             )
         except Exception:
-            pass # フォーマットが異なる場合は自動スキップ
+            pass
 
 # --------------------------------------------------
 # Bot起動時処理
 # --------------------------------------------------
 @bot.event
 async def on_ready():
-    # スラッシュコマンドの同期
     await bot.tree.sync()
-    # 永続的なViewの登録
     bot.add_view(PanelView())
-    # リマインダータスクの開始
     if not check_reminders.is_running():
         check_reminders.start()
     print(f"Logged in as {bot.user.name}")
@@ -403,10 +472,8 @@ async def on_ready():
 # 起動メイン処理
 # --------------------------------------------------
 if __name__ == "__main__":
-    # Webサーバーを別スレッドで開始
     threading.Thread(target=run_flask, daemon=True).start()
 
-    # Discord Botの起動
     token = os.environ.get("DISCORD_BOT_TOKEN")
     if token:
         bot.run(token)
