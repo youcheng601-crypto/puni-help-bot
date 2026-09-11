@@ -372,9 +372,11 @@ class HelpCardView(ui.View):
 
             await interaction.response.edit_message(embed=embed, view=self)
         except Exception:
-            pass
-        
-        await interaction.response.send_message("✅ 討伐完了として処理しました。", ephemeral=True)
+            if not interaction.response.is_done():
+                await interaction.response.send_message("✅ 討伐完了として処理しました。", ephemeral=True)
+                return
+
+        await interaction.followup.send("✅ 討伐完了として処理しました。", ephemeral=True)
 
 # --------------------------------------------------
 # UI: パネル常駐ボタン View
@@ -427,34 +429,34 @@ class ManageSelect(ui.Select):
 # --------------------------------------------------
 # アプリケーションコマンド（Slash Commands）
 # --------------------------------------------------
-@bot.tree.command(name="チャンネル設定", description="【管理者】パネル用・ログ用・募集用のチャンネルを設定します")
+@bot.tree.command(name="channel_settings", description="【管理者】パネル用・ログ用・募集用のチャンネルを設定します")
 @app_commands.describe(
-    パネル用="お助け掲示板のパネルを置くチャンネル",
-    ログ集計用="イベント終了時のランキング等を送信するチャンネル",
-    募集用チャンネル="お助け募集カードが自動送信されるチャンネル（省略時は実行した部屋）"
+    panel_channel="お助け掲示板のパネルを置くチャンネル",
+    log_channel="イベント終了時のランキング等を送信するチャンネル",
+    request_channel="お助け募集カードが自動送信されるチャンネル（省略時は実行した部屋）"
 )
 async def set_channels(
     interaction: discord.Interaction, 
-    パネル用: discord.TextChannel, 
-    ログ集計用: discord.TextChannel,
-    募集用チャンネル: discord.TextChannel = None
+    panel_channel: discord.TextChannel,
+    log_channel: discord.TextChannel,
+    request_channel: discord.TextChannel = None
 ):
     if not await admin_check(interaction):
         return
 
-    db["panel_channel_id"] = パネル用.id
-    db["log_channel_id"] = ログ集計用.id
-    if 募集用チャンネル:
-        db["request_channel_id"] = 募集用チャンネル.id
+    db["panel_channel_id"] = panel_channel.id
+    db["log_channel_id"] = log_channel.id
+    if request_channel:
+        db["request_channel_id"] = request_channel.id
 
-    req_ch_text = f"\n・お助け募集送信先: {募集用チャンネル.mention}" if 募集用チャンネル else "\n・お助け募集送信先: 未設定（実行した部屋）"
+    req_ch_text = f"\n・お助け募集送信先: {request_channel.mention}" if request_channel else "\n・お助け募集送信先: 未設定（実行した部屋）"
     
     await interaction.response.send_message(
-        f"✅ チャンネルを設定しました！\n・パネル設置先: {パネル用.mention}\n・ログ用: {ログ集計用.mention}{req_ch_text}",
+        f"✅ チャンネルを設定しました！\n・パネル設置先: {panel_channel.mention}\n・ログ用: {log_channel.mention}{req_ch_text}",
         ephemeral=True
     )
 
-@bot.tree.command(name="パネル設置", description="【管理者】お助け募集パネルを設置します")
+@bot.tree.command(name="setup_panel", description="【管理者】お助け募集パネルを設置します")
 async def setup_panel(interaction: discord.Interaction):
     if not await admin_check(interaction):
         return
@@ -469,7 +471,7 @@ async def setup_panel(interaction: discord.Interaction):
     await interaction.channel.send(embed=embed, view=PanelView())
     await interaction.response.send_message("お助けパネルを設置しました！", ephemeral=True)
 
-@bot.tree.command(name="開始", description="【管理者】お助けイベント期間を開始し、集計データを初期化します")
+@bot.tree.command(name="start_event", description="【管理者】お助けイベント期間を開始し、集計データを初期化します")
 async def start_event(interaction: discord.Interaction):
     if not await admin_check(interaction):
         return
@@ -486,7 +488,7 @@ async def start_event(interaction: discord.Interaction):
     )
     await interaction.response.send_message(embed=embed)
 
-@bot.tree.command(name="終了", description="【管理者】お助けイベントを終了し、貢献度ランキングを表示します")
+@bot.tree.command(name="end_event", description="【管理者】お助けイベントを終了し、貢献度ランキングを表示します")
 async def end_event(interaction: discord.Interaction):
     if not await admin_check(interaction):
         return
@@ -512,7 +514,7 @@ async def end_event(interaction: discord.Interaction):
 
     await interaction.response.send_message(embed=embed)
 
-@bot.tree.command(name="スケジュール", description="現在残っているお助け予定を昇順で一覧表示します")
+@bot.tree.command(name="schedule", description="現在残っているお助け予定を昇順で一覧表示します")
 async def show_schedule(interaction: discord.Interaction):
     if not db["help_requests"]:
         await interaction.response.send_message("📅 現在予定されているお助けはありません。", ephemeral=True)
@@ -545,7 +547,7 @@ async def show_schedule(interaction: discord.Interaction):
 
     await interaction.response.send_message(embed=embed)
 
-@bot.tree.command(name="募集管理", description="【管理者】消えてしまったカード等、不要になったデータをメニューから選んで削除・整理します")
+@bot.tree.command(name="manage_requests", description="【管理者】消えてしまったカード等、不要になったデータをメニューから選んで削除・整理します")
 async def manage_requests(interaction: discord.Interaction):
     if not await admin_check(interaction):
         return
