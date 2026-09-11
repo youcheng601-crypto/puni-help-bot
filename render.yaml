@@ -3,7 +3,7 @@ services:
     name: puni-help-bot
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: python puni-help.py
+    startCommand: python main.py
     envVars:
       - key: DISCORD_BOT_TOKEN
         sync: false
