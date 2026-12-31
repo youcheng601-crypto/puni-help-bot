@@ -83,7 +83,13 @@
     th { color: var(--muted); font-size: 10px; }
     .empty { padding: 28px 10px; color: var(--muted); text-align: center; font-size: 13px; }
     .event-toggle { display: flex; align-items: center; justify-content: space-between; gap: 15px; margin-bottom: 20px; padding: 14px; border: 1px solid var(--line); border-radius: 6px; }
-    .event-toggle input { width: 19px; min-height: 19px; accent-color: var(--green); }
+    .event-switch-control { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 12px; font-weight: 800; }
+    .event-switch { display: inline-flex; align-items: center; width: 48px; height: 28px; padding: 3px; border: 0; border-radius: 999px; background: #aab3ad; transition: background .18s ease; }
+    .event-switch[aria-checked="true"] { background: var(--green); }
+    .event-switch:focus-visible { outline: 3px solid rgba(40,120,90,.25); outline-offset: 2px; }
+    .event-switch-thumb { width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.2); transition: transform .18s ease; }
+    .event-switch[aria-checked="true"] .event-switch-thumb { transform: translateX(20px); }
+    .event-switch:disabled { opacity: .6; cursor: wait; }
     .login-wrap { display: grid; min-height: calc(100vh - 83px); place-items: center; }
     .login-card { width: min(480px, 100%); padding: 38px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); box-shadow: var(--shadow); }
     .login-card h1 { margin-bottom: 12px; font-size: 30px; }
@@ -145,7 +151,8 @@
           <form class="surface" id="request-form">
             <div class="form-grid">
               <div class="field"><label for="level">対象レベル</label><input id="level" maxlength="50" placeholder="例: Lv10" required></div>
-              <div class="field"><label for="date">開始日時</label><input id="date" placeholder="8/8 21:30" required></div>
+              <div class="field"><label for="date">開始日</label><input id="date" type="date" required></div>
+              <div class="field"><label for="start-time">開始時刻</label><input id="start-time" type="time" step="60" required></div>
               <div class="field full"><label for="memo">メモ</label><textarea id="memo" maxlength="500" placeholder="参加者への連絡事項"></textarea></div>
             </div>
             <div class="form-actions"><button class="primary-button" type="submit">募集を送信</button></div>
@@ -170,11 +177,19 @@
         <section class="panel" id="panel-admin">
           <div class="section-head"><div><h2>サーバー設定</h2><p class="section-subtitle">Botが参加しているサーバーのチャンネルを指定します。</p></div></div>
           <form class="surface" id="settings-form">
-            <label class="event-toggle" for="event-active"><span><strong>イベント受付</strong><br><small class="section-subtitle">有効時、サイトからお助け募集を送信できます。</small></span><input type="checkbox" id="event-active"></label>
+            <div class="event-toggle">
+              <span><strong>イベント受付</strong><br><small class="section-subtitle">切り替えると確認後すぐに反映されます。</small></span>
+              <span class="event-switch-control">
+                <button class="event-switch" id="event-active" type="button" role="switch" aria-checked="false" aria-label="イベント受付">
+                  <span class="event-switch-thumb"></span>
+                </button>
+                <span id="event-active-label">OFF</span>
+              </span>
+            </div>
             <div class="form-grid">
               <div class="field"><label for="panel-channel">パネル設置チャンネル</label><select id="panel-channel" required></select></div>
               <div class="field"><label for="log-channel">ログ・集計チャンネル</label><select id="log-channel" required></select></div>
-              <div class="field full"><label for="request-channel">募集カード送信先</label><select id="request-channel" required></select></div>
+              <div class="field full"><label for="request-channel">募集カード送信先</label><select id="request-channel"></select></div>
             </div>
             <div class="form-actions"><button class="primary-button" type="submit">サーバー設定を保存</button></div>
           </form>
@@ -190,11 +205,47 @@
     const csrfToken = {{ csrf_token|tojson }};
     const adminEnabled = {{ user.is_admin|tojson }};
     const notice = document.querySelector('#notice');
+    const channelDefaultsStorageKey = 'puniBot.channelDefaults';
 
     function showNotice(message, isError = false) {
       notice.textContent = message;
       notice.className = `notice visible ${isError ? 'error' : 'success'}`;
       window.setTimeout(() => notice.classList.remove('visible'), 5000);
+    }
+
+    function loadChannelDefaults() {
+      try {
+        const saved = localStorage.getItem(channelDefaultsStorageKey);
+        if (!saved) return {};
+        const parsed = JSON.parse(saved);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('保存データの形式が正しくありません。');
+        }
+        return parsed;
+      } catch (error) {
+        console.error('チャンネル設定の既定値を読み込めませんでした。', error);
+        showNotice('ブラウザーに保存したチャンネルの既定値を読み込めませんでした。', true);
+        return {};
+      }
+    }
+
+    function saveChannelDefaults(settings) {
+      try {
+        localStorage.setItem(channelDefaultsStorageKey, JSON.stringify({
+          panel_channel_id: settings.panel_channel_id,
+          log_channel_id: settings.log_channel_id,
+          request_channel_id: settings.request_channel_id || '',
+        }));
+        return true;
+      } catch (error) {
+        console.error('チャンネル設定の既定値を保存できませんでした。', error);
+        return false;
+      }
+    }
+
+    function setEventSwitch(enabled) {
+      document.querySelector('#event-active').setAttribute('aria-checked', String(enabled));
+      document.querySelector('#event-active-label').textContent = enabled ? 'ON' : 'OFF';
     }
 
     async function api(path, options = {}) {
@@ -230,6 +281,7 @@
       document.querySelector('#avg-damage').value = data.profile.avg_damage || '';
       document.querySelector('#friend-code').value = data.profile.friend_code || '';
       if (adminEnabled) {
+        const channelDefaults = loadChannelDefaults();
         const selects = {
           panel_channel_id: document.querySelector('#panel-channel'),
           log_channel_id: document.querySelector('#log-channel'),
@@ -239,9 +291,13 @@
           select.replaceChildren(new Option('チャンネルを選択', ''));
           if (key === 'request_channel_id') select.add(new Option('パネル設置先を使用', ''));
           data.channels.forEach(channel => select.add(new Option(`#${channel.name}`, channel.id)));
-          select.value = data.settings[key] ? String(data.settings[key]) : '';
+          const serverValue = data.settings[key] ? String(data.settings[key]) : '';
+          const browserValue = typeof channelDefaults[key] === 'string' ? channelDefaults[key] : '';
+          const selectedValue = serverValue || browserValue;
+          select.value = selectedValue;
+          if (selectedValue && select.value !== selectedValue) channelDefaults[key] = '';
         });
-        document.querySelector('#event-active').checked = data.event_active;
+        setEventSwitch(data.event_active);
       }
     }
 
@@ -265,6 +321,7 @@
         const data = await api('/api/requests', { method: 'POST', body: JSON.stringify({
           level: document.querySelector('#level').value,
           date: document.querySelector('#date').value,
+          time: document.querySelector('#start-time').value,
           memo: document.querySelector('#memo').value,
         }) });
         showNotice(data.message);
@@ -276,16 +333,50 @@
 
     if (adminEnabled) document.querySelector('#settings-form').addEventListener('submit', async event => {
       event.preventDefault();
+      const settings = {
+        panel_channel_id: document.querySelector('#panel-channel').value,
+        log_channel_id: document.querySelector('#log-channel').value,
+        request_channel_id: document.querySelector('#request-channel').value || null,
+      };
       try {
         const data = await api('/api/settings', { method: 'POST', body: JSON.stringify({
-          panel_channel_id: document.querySelector('#panel-channel').value,
-          log_channel_id: document.querySelector('#log-channel').value,
-          request_channel_id: document.querySelector('#request-channel').value || null,
-          event_active: document.querySelector('#event-active').checked,
+          ...settings,
         }) });
-        showNotice(data.message);
+        const defaultsSaved = saveChannelDefaults(settings);
+        showNotice(
+          defaultsSaved
+            ? data.message
+            : `${data.message} ただし、このブラウザーには既定値を保存できませんでした。`,
+          !defaultsSaved,
+        );
         await loadDashboard();
       } catch (error) { showNotice(error.message, true); }
+    });
+
+    if (adminEnabled) document.querySelector('#event-active').addEventListener('click', async event => {
+      const control = event.currentTarget;
+      const enabled = control.getAttribute('aria-checked') !== 'true';
+      const prompt = enabled
+        ? 'イベント受付を開始します。Discordとサイトから新しい募集ができるようになります。よろしいですか？'
+        : 'イベント受付を停止します。新しい募集の作成ができなくなります。よろしいですか？';
+      if (!window.confirm(prompt)) return;
+
+      control.disabled = true;
+      try {
+        const data = await api('/api/event', {
+          method: 'POST',
+          body: JSON.stringify({ event_active: enabled }),
+        });
+        setEventSwitch(enabled);
+        const status = document.querySelector('#event-status');
+        status.textContent = enabled ? '受付中' : '受付停止中';
+        status.classList.toggle('off', !enabled);
+        showNotice(data.message);
+      } catch (error) {
+        showNotice(error.message, true);
+      } finally {
+        control.disabled = false;
+      }
     });
 
     document.querySelector('#logout').addEventListener('click', async () => {
