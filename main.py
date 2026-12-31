@@ -237,7 +237,7 @@ def save_profile():
     return jsonify(message="プロフィールを保存しました。")
 
 
-async def publish_web_request(user, level, date_text, memo):
+async def publish_web_request(user, level, start_dt, memo):
     guild_id = target_guild_id()
     guild = bot.get_guild(guild_id) if guild_id else None
     if not guild:
@@ -249,13 +249,9 @@ async def publish_web_request(user, level, date_text, memo):
     if channel is None:
         raise RuntimeError("管理者が募集送信先チャンネルを設定していません。")
 
-    month_day, hour_minute = date_text.split()
-    month, day = map(int, month_day.split("/"))
-    hour, minute = map(int, hour_minute.split(":"))
     now = datetime.datetime.now()
-    sort_dt = datetime.datetime(now.year, month, day, hour, minute)
-    formatted_date = f"{month:02d}/{day:02d}"
-    formatted_time = f"{hour:02d}:{minute:02d}"
+    formatted_date = f"{start_dt.month:02d}/{start_dt.day:02d}"
+    formatted_time = f"{start_dt.hour:02d}:{start_dt.minute:02d}"
     profile = db["user_profiles"].get(user["id"], {})
     friend_code = profile.get("friend_code", "未登録")
 
@@ -276,7 +272,7 @@ async def publish_web_request(user, level, date_text, memo):
         "level": level,
         "date_str": formatted_date,
         "start_time_str": formatted_time,
-        "sort_dt": sort_dt,
+        "sort_dt": start_dt,
         "memo": memo,
         "first_hits": [],
         "full_hits": [],
@@ -296,25 +292,44 @@ def create_web_request():
         return jsonify(error="現在イベント期間外です。管理者にイベント開始を依頼してください。"), 409
     values = request.get_json(silent=True) or {}
     level = str(values.get("level", "")).strip()[:50]
-    date_text = str(values.get("date", "")).strip()
+    date_value = str(values.get("date", "")).strip()
+    time_value = str(values.get("time", "")).strip()
     memo = str(values.get("memo", "")).strip()[:500]
     try:
-        parts = date_text.replace("　", " ").split()
-        if len(parts) != 2:
-            raise ValueError
-        month, day = map(int, parts[0].split("/"))
-        hour, minute = map(int, parts[1].split(":"))
-        datetime.datetime(datetime.datetime.now().year, month, day, hour, minute)
-        date_text = f"{month}/{day} {hour}:{minute:02d}"
+        if time_value:
+            start_dt = datetime.datetime.strptime(
+                f"{date_value} {time_value}",
+                "%Y-%m-%d %H:%M",
+            )
+        else:
+            parts = date_value.replace("　", " ").split()
+            if len(parts) != 2:
+                raise ValueError
+            month, day = map(int, parts[0].split("/"))
+            hour, minute = map(int, parts[1].split(":"))
+            start_dt = datetime.datetime(datetime.datetime.now().year, month, day, hour, minute)
     except (ValueError, TypeError):
-        return jsonify(error="日時は「8/8 21:30」の形式で入力してください。"), 400
+        return jsonify(error="開始日と時刻を正しく選択してください。"), 400
     if not level:
         return jsonify(error="対象レベルを入力してください。"), 400
     try:
-        jump_url = run_bot_coroutine(publish_web_request(user, level, date_text, memo))
+        jump_url = run_bot_coroutine(publish_web_request(user, level, start_dt, memo))
     except (RuntimeError, TimeoutError, discord.DiscordException) as error:
         return jsonify(error=str(error)), 503
     return jsonify(message="お助け募集を送信しました。", jump_url=jump_url)
+
+
+@app.route("/api/event", methods=["POST"])
+def save_event_status():
+    user, error = require_api_user(admin=True)
+    if error:
+        return error
+    values = request.get_json(silent=True) or {}
+    event_active = values.get("event_active")
+    if not isinstance(event_active, bool):
+        return jsonify(error="イベント受付の状態を指定してください。"), 400
+    db["event_active"] = event_active
+    return jsonify(message="イベント受付を開始しました。" if event_active else "イベント受付を停止しました。")
 
 
 @app.route("/api/settings", methods=["POST"])
@@ -341,8 +356,6 @@ def save_settings():
             return jsonify(error="対象サーバーのテキストチャンネルをすべて選択してください。"), 400
         channel_values[key] = channel.id
     db.update(channel_values)
-    if isinstance(values.get("event_active"), bool):
-        db["event_active"] = values["event_active"]
     return jsonify(message="設定を保存しました。")
 
 
