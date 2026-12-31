@@ -28,6 +28,21 @@ web_sessions = {}
 web_sessions_lock = threading.Lock()
 
 
+def load_extra_admin_user_ids():
+    user_ids = set()
+    for value in os.environ.get("EXTRA_ADMIN_USER_IDS", "").split(","):
+        value = value.strip()
+        if not value:
+            continue
+        if not value.isascii() or not value.isdigit():
+            raise ValueError("EXTRA_ADMIN_USER_IDS must contain comma-separated Discord user IDs.")
+        user_ids.add(int(value))
+    return user_ids
+
+
+EXTRA_ADMIN_USER_IDS = load_extra_admin_user_ids()
+
+
 def target_guild_id():
     configured_id = os.environ.get("DISCORD_GUILD_ID")
     if configured_id:
@@ -151,7 +166,7 @@ def auth_callback():
         return "Botの対象サーバーに参加しているDiscordアカウントでログインしてください。", 403
 
     permissions = int(membership.get("permissions", "0"))
-    is_admin = membership.get("owner", False) or any(
+    is_admin = int(profile["id"]) in EXTRA_ADMIN_USER_IDS or membership.get("owner", False) or any(
         permissions & flag for flag in (8, 16, 32, 8192)
     )
     session_id = secrets.token_urlsafe(32)
@@ -368,12 +383,19 @@ db = {
 # 共通チェック関数（管理者権限）
 # --------------------------------------------------
 def is_admin(interaction: discord.Interaction) -> bool:
+    guild_id = target_guild_id()
+    if (
+        guild_id is not None
+        and interaction.guild_id == guild_id
+        and interaction.user.id in EXTRA_ADMIN_USER_IDS
+    ):
+        return True
     perms = interaction.user.guild_permissions
     return perms.administrator or perms.manage_channels or perms.manage_messages
 
 async def admin_check(interaction: discord.Interaction) -> bool:
     if not is_admin(interaction):
-        await interaction.response.send_message("❌ このコマンドは管理者、または「チャンネルの管理」「メッセージの管理」の権限を持つ人のみ使用できます。", ephemeral=True)
+        await interaction.response.send_message("❌ この操作にはサーバー管理権限、または登録済みの追加管理者権限が必要です。", ephemeral=True)
         return False
     return True
 
