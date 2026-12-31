@@ -1,19 +1,345 @@
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands, ui
+import asyncio
 import datetime
+import json
 import os
+import secrets
 import threading
-from flask import Flask
+import urllib.error
+import urllib.parse
+import urllib.request
+from flask import Flask, jsonify, redirect, render_template, request, session, url_for
 
 # --------------------------------------------------
 # Render無料プランでBotを常時稼働(スリープ防止)させるWebサーバー
 # --------------------------------------------------
-app = Flask(__name__)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+app = Flask(__name__, template_folder=os.path.join(BASE_DIR, "templates"))
+app.secret_key = os.environ.get("WEB_SESSION_SECRET") or secrets.token_hex(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("DASHBOARD_BASE_URL", "").startswith("https://"),
+)
 
-@app.route('/')
+web_sessions = {}
+web_sessions_lock = threading.Lock()
+
+
+def target_guild_id():
+    configured_id = os.environ.get("DISCORD_GUILD_ID")
+    if configured_id:
+        try:
+            return int(configured_id)
+        except ValueError:
+            return None
+    if len(bot.guilds) == 1:
+        return bot.guilds[0].id
+    return None
+
+
+def get_web_user():
+    session_id = session.get("web_session_id")
+    if not session_id:
+        return None
+    with web_sessions_lock:
+        return web_sessions.get(session_id)
+
+
+def discord_api_request(url, access_token=None, form_data=None):
+    headers = {"User-Agent": "PuniPuniBotDashboard/1.0"}
+    data = None
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
+    if form_data is not None:
+        data = urllib.parse.urlencode(form_data).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=15) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def require_api_user(admin=False):
+    user = get_web_user()
+    if not user:
+        return None, (jsonify(error="Discordアカウントでログインしてください。"), 401)
+    if admin and not user.get("is_admin"):
+        return None, (jsonify(error="この操作にはサーバー管理権限が必要です。"), 403)
+    if request.method == "POST" and request.headers.get("X-CSRF-Token") != user.get("csrf_token"):
+        return None, (jsonify(error="リクエストを確認できませんでした。ページを再読み込みしてください。"), 400)
+    return user, None
+
+
+def run_bot_coroutine(coroutine):
+    if not bot.is_ready():
+        raise RuntimeError("BotがDiscordに接続されていません。")
+    return asyncio.run_coroutine_threadsafe(coroutine, bot.loop).result(timeout=20)
+
+
+@app.route("/")
 def home():
+    user = get_web_user()
+    guild = bot.get_guild(target_guild_id()) if target_guild_id() else None
+    return render_template(
+        "dashboard.html",
+        user=user,
+        server_name=guild.name if guild else "サーバー未接続",
+        csrf_token=user.get("csrf_token", "") if user else "",
+    )
+
+
+@app.route("/healthz")
+def health_check():
     return "PuniPuni Bot is running!"
+
+
+@app.route("/auth/login")
+def auth_login():
+    client_id = os.environ.get("DISCORD_CLIENT_ID")
+    base_url = os.environ.get("DASHBOARD_BASE_URL", "").rstrip("/")
+    if not client_id or not base_url:
+        return "DISCORD_CLIENT_ID と DASHBOARD_BASE_URL を設定してください。", 503
+    state = secrets.token_urlsafe(32)
+    session["oauth_state"] = state
+    params = urllib.parse.urlencode({
+        "client_id": client_id,
+        "redirect_uri": f"{base_url}/auth/callback",
+        "response_type": "code",
+        "scope": "identify guilds",
+        "state": state,
+    })
+    return redirect(f"https://discord.com/oauth2/authorize?{params}")
+
+
+@app.route("/auth/callback")
+def auth_callback():
+    expected_state = session.pop("oauth_state", None)
+    if not expected_state or not secrets.compare_digest(expected_state, request.args.get("state", "")):
+        return "ログイン状態を確認できませんでした。もう一度お試しください。", 400
+    if request.args.get("error"):
+        return "Discordログインがキャンセルされました。", 400
+
+    client_id = os.environ.get("DISCORD_CLIENT_ID")
+    client_secret = os.environ.get("DISCORD_CLIENT_SECRET")
+    base_url = os.environ.get("DASHBOARD_BASE_URL", "").rstrip("/")
+    if not client_id or not client_secret or not base_url:
+        return "Discord OAuth2の環境変数が不足しています。", 503
+
+    try:
+        token_data = discord_api_request(
+            "https://discord.com/api/oauth2/token",
+            form_data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "grant_type": "authorization_code",
+                "code": request.args.get("code", ""),
+                "redirect_uri": f"{base_url}/auth/callback",
+            },
+        )
+        access_token = token_data["access_token"]
+        profile = discord_api_request("https://discord.com/api/users/@me", access_token)
+        guilds = discord_api_request("https://discord.com/api/users/@me/guilds", access_token)
+    except (urllib.error.URLError, KeyError, ValueError) as error:
+        app.logger.warning("Discord OAuth2 failed: %s", error)
+        return "Discordログインに失敗しました。設定を確認して再度お試しください。", 502
+
+    server_id = target_guild_id()
+    membership = next((item for item in guilds if item.get("id") == str(server_id)), None)
+    if not membership:
+        return "Botの対象サーバーに参加しているDiscordアカウントでログインしてください。", 403
+
+    permissions = int(membership.get("permissions", "0"))
+    is_admin = membership.get("owner", False) or any(
+        permissions & flag for flag in (8, 16, 32, 8192)
+    )
+    session_id = secrets.token_urlsafe(32)
+    csrf_token = secrets.token_urlsafe(32)
+    avatar = profile.get("avatar")
+    user = {
+        "id": int(profile["id"]),
+        "name": profile.get("global_name") or profile.get("username", "Discord user"),
+        "avatar_url": f"https://cdn.discordapp.com/avatars/{profile['id']}/{avatar}.png" if avatar else None,
+        "is_admin": is_admin,
+        "csrf_token": csrf_token,
+    }
+    with web_sessions_lock:
+        web_sessions[session_id] = user
+    session.clear()
+    session["web_session_id"] = session_id
+    return redirect(url_for("home"))
+
+
+@app.route("/api/dashboard")
+def dashboard_data():
+    user, error = require_api_user()
+    if error:
+        return error
+    guild_id = target_guild_id()
+    guild = bot.get_guild(guild_id) if guild_id else None
+    channels = []
+    if guild and user["is_admin"]:
+        channels = [{"id": str(channel.id), "name": channel.name} for channel in guild.text_channels]
+    profile = db["user_profiles"].get(user["id"], {})
+    requests_list = [
+        {
+            "level": item["level"],
+            "date": f"{item.get('date_str', '')} {item['start_time_str']}",
+            "author": item.get("author_name", ""),
+            "participants": len(item["first_hits"]) + len(item["full_hits"]),
+        }
+        for item in sorted(db["help_requests"].values(), key=lambda entry: entry.get("sort_dt", datetime.datetime.min))
+    ]
+    return jsonify(
+        is_admin=user["is_admin"],
+        event_active=db["event_active"],
+        channels=channels,
+        profile=profile,
+        requests=requests_list,
+        settings={
+            "panel_channel_id": db["panel_channel_id"],
+            "log_channel_id": db["log_channel_id"],
+            "request_channel_id": db["request_channel_id"],
+        },
+    )
+
+
+@app.route("/api/profile", methods=["POST"])
+def save_profile():
+    user, error = require_api_user()
+    if error:
+        return error
+    values = request.get_json(silent=True) or {}
+    profile = {
+        "tokko": str(values.get("tokko", "")).strip()[:100],
+        "avg_damage": str(values.get("avg_damage", "")).strip()[:100],
+        "friend_code": str(values.get("friend_code", "")).strip()[:20],
+    }
+    if not all(profile.values()):
+        return jsonify(error="特攻、平均ダメージ、フレンドコードを入力してください。"), 400
+    db["user_profiles"][user["id"]] = profile
+    return jsonify(message="プロフィールを保存しました。")
+
+
+async def publish_web_request(user, level, date_text, memo):
+    guild_id = target_guild_id()
+    guild = bot.get_guild(guild_id) if guild_id else None
+    if not guild:
+        raise RuntimeError("Botが対象サーバーに接続されていません。")
+    channel_id = db.get("request_channel_id")
+    channel = guild.get_channel(channel_id) if channel_id else None
+    if channel is None:
+        channel = guild.get_channel(db.get("panel_channel_id")) if db.get("panel_channel_id") else None
+    if channel is None:
+        raise RuntimeError("管理者が募集送信先チャンネルを設定していません。")
+
+    month_day, hour_minute = date_text.split()
+    month, day = map(int, month_day.split("/"))
+    hour, minute = map(int, hour_minute.split(":"))
+    now = datetime.datetime.now()
+    sort_dt = datetime.datetime(now.year, month, day, hour, minute)
+    formatted_date = f"{month:02d}/{day:02d}"
+    formatted_time = f"{hour:02d}:{minute:02d}"
+    profile = db["user_profiles"].get(user["id"], {})
+    friend_code = profile.get("friend_code", "未登録")
+
+    embed = discord.Embed(title=f"🔴 【お助け募集】レベル: {level}", color=discord.Color.red())
+    embed.add_field(name="👑 依頼者", value=f"<@{user['id']}>", inline=True)
+    embed.add_field(name="👾 対象レベル", value=level, inline=True)
+    embed.add_field(name="🔑 フレンドコード", value=f"`{friend_code}`", inline=True)
+    embed.add_field(name="📅 日時", value=f"{formatted_date} {formatted_time}", inline=False)
+    if memo:
+        embed.add_field(name="📝 メモ", value=memo, inline=False)
+    embed.add_field(name="👥 現在の参加予定 (0名)", value="まだ参加者はいません", inline=False)
+
+    message = await channel.send(embed=embed, view=HelpCardView(author_id=user["id"]))
+    db["help_requests"][message.id] = {
+        "author_id": user["id"],
+        "author_name": user["name"],
+        "channel_id": channel.id,
+        "level": level,
+        "date_str": formatted_date,
+        "start_time_str": formatted_time,
+        "sort_dt": sort_dt,
+        "memo": memo,
+        "first_hits": [],
+        "full_hits": [],
+        "auto_completed": False,
+        "created_at": now,
+    }
+    await update_and_send_auto_schedule(channel)
+    return message.jump_url
+
+
+@app.route("/api/requests", methods=["POST"])
+def create_web_request():
+    user, error = require_api_user()
+    if error:
+        return error
+    if not db["event_active"]:
+        return jsonify(error="現在イベント期間外です。管理者にイベント開始を依頼してください。"), 409
+    values = request.get_json(silent=True) or {}
+    level = str(values.get("level", "")).strip()[:50]
+    date_text = str(values.get("date", "")).strip()
+    memo = str(values.get("memo", "")).strip()[:500]
+    try:
+        parts = date_text.replace("　", " ").split()
+        if len(parts) != 2:
+            raise ValueError
+        month, day = map(int, parts[0].split("/"))
+        hour, minute = map(int, parts[1].split(":"))
+        datetime.datetime(datetime.datetime.now().year, month, day, hour, minute)
+        date_text = f"{month}/{day} {hour}:{minute:02d}"
+    except (ValueError, TypeError):
+        return jsonify(error="日時は「8/8 21:30」の形式で入力してください。"), 400
+    if not level:
+        return jsonify(error="対象レベルを入力してください。"), 400
+    try:
+        jump_url = run_bot_coroutine(publish_web_request(user, level, date_text, memo))
+    except (RuntimeError, TimeoutError, discord.DiscordException) as error:
+        return jsonify(error=str(error)), 503
+    return jsonify(message="お助け募集を送信しました。", jump_url=jump_url)
+
+
+@app.route("/api/settings", methods=["POST"])
+def save_settings():
+    user, error = require_api_user(admin=True)
+    if error:
+        return error
+    guild_id = target_guild_id()
+    guild = bot.get_guild(guild_id) if guild_id else None
+    if not guild:
+        return jsonify(error="Botが対象サーバーに接続されていません。"), 503
+    values = request.get_json(silent=True) or {}
+    channel_values = {}
+    for key in ("panel_channel_id", "log_channel_id", "request_channel_id"):
+        raw_id = values.get(key)
+        if key == "request_channel_id" and not raw_id:
+            channel_values[key] = None
+            continue
+        try:
+            channel = guild.get_channel(int(raw_id))
+        except (TypeError, ValueError):
+            channel = None
+        if not isinstance(channel, discord.TextChannel):
+            return jsonify(error="対象サーバーのテキストチャンネルをすべて選択してください。"), 400
+        channel_values[key] = channel.id
+    db.update(channel_values)
+    if isinstance(values.get("event_active"), bool):
+        db["event_active"] = values["event_active"]
+    return jsonify(message="設定を保存しました。")
+
+
+@app.route("/api/logout", methods=["POST"])
+def logout():
+    user, error = require_api_user()
+    if error:
+        return error
+    session_id = session.pop("web_session_id", None)
+    with web_sessions_lock:
+        web_sessions.pop(session_id, None)
+    return jsonify(message="ログアウトしました。")
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
